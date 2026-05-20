@@ -394,12 +394,12 @@ Pull requests welcome. For major changes, open an issue first.
 
 ## 📄 License
 
-MIT © (CipherxHub)](https://github.com/cipherxhub)
+MIT © [(CipherxHub)](https://github.com/cipherxhub)
 
 ---
 
 ## 👤 Author
 
-**CipherxHub** (https://github.com/cipherxhub)
+[**CipherxHub**](https://github.com/cipherxhub)
 
 > *"Security is a process, not a product."* — Bruce Schneier
