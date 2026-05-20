@@ -12,7 +12,7 @@
 **Deploy a production-grade IKEv2/IPSec VPN server in under 3 minutes.**  
 Automates all 22 manual steps — PKI, StrongSwan, UFW, multi-user support — with a single script.
 
-[Features](#-features) · [Quick Start](#-quick-start) · [How It Works](#-how-it-works) · [Client Setup](#-client-setup) · [Security](#-security-notes) · [Troubleshooting](#-troubleshooting)
+[Manual Setup Guide](manual-steps.md) . [Features](#-features) · [Quick Start](#-quick-start) · [How It Works](#-how-it-works) · [Client Setup](#-client-setup) · [Security](#-security-notes) · [Troubleshooting](#-troubleshooting)
 
 </div>
 
