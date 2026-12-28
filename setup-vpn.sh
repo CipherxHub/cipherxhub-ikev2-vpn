@@ -125,6 +125,10 @@ Usage: sudo bash setup-vpn.sh [COMMAND] [OPTIONS]
 Commands
   install               Set up the server (the default). Safe to run again:
                         it keeps the certificate authority and the users.
+  user list             List the VPN users
+  user add NAME         Add a user
+  user passwd NAME      Change a user's password
+  user remove NAME      Remove a user and end their session
   export                Write the client files to /root/vpn-export again
 
 Install options
@@ -146,6 +150,8 @@ Install options
                         connections in it (a backup is kept)
 
 Other options
+  --password-stdin      user add/passwd: read the password from standard input
+  --generate            user add/passwd: generate a password and print it
   --ca-key FILE         install: use a CA key kept elsewhere
   -y, --yes             Ask nothing; use the options, existing settings
                         and defaults
@@ -1110,6 +1116,38 @@ restart_vpn() {
     die "strongSwan did not start with the new settings. Check: journalctl -u strongswan-starter"
 }
 
+reload_secrets() {
+    if service_active; then
+        run ipsec rereadsecrets
+    else
+        warn "The VPN service isn't running. The change applies when it starts."
+    fi
+}
+
+# "CONNECTION[ID] USER" for each connected client.
+connected_clients() {
+    ipsec statusall 2>/dev/null | awk '
+        match($0, /^ *[^ ]+\[[0-9]+\]: Remote EAP identity: /) {
+            sa = $1; sub(/:$/, "", sa)
+            print sa, substr($0, RSTART + RLENGTH)
+        }' || true
+}
+
+end_sessions() { # end_sessions USER
+    local sa user
+    while read -r sa user; do
+        if same_user "$user" "$1"; then
+            if (( DRY_RUN )); then
+                run ipsec down "$sa"
+            elif ipsec down "$sa" >/dev/null; then
+                info "Ended a session of $1."
+            else
+                warn "Could not end the session $sa of $1."
+            fi
+        fi
+    done < <(connected_clients)
+}
+
 # ── install ────────────────────────────────────────────────────
 resolve_crypto() { # EXISTING_IKE EXISTING_ESP — sets IKE, ESP and CRYPTO
     local mode="$OPT_CRYPTO"
@@ -1178,7 +1216,7 @@ choose_users() {
         ask count "How many VPN users do you want to $( (( low )) && echo create || echo add)? [$low-10]: "
         count="${count:-$low}"
         if [[ ! "$count" =~ ^[0-9]{1,2}$ ]] || (( 10#$count < low || 10#$count > 10 )); then
-            die "Please enter a number between $low and 10."
+            die "Please enter a number between $low and 10. More users can be added later with: user add NAME"
         fi
         for (( i = 1; i <= 10#$count; i++ )); do
             echo ""
@@ -1457,12 +1495,71 @@ install_summary() {
   Next: copy the files from $EXPORT_DIR to your devices
   and follow docs/clients.md.
 
+  Users  : sudo bash setup-vpn.sh user add NAME
   Logs   : sudo journalctl -u strongswan-starter -f
 EOF
 }
 
 # ── user ───────────────────────────────────────────────────────
 require_installed() { is_installed || die "The VPN isn't set up on this server yet. Run: sudo bash setup-vpn.sh"; }
+
+choose_password() { # sets PASSWORD for TARGET
+    local problem
+    if (( GENERATE )); then
+        PASSWORD=$(generate_password)
+    elif (( PASSWORD_STDIN )); then
+        IFS= read -r PASSWORD || [[ -n "$PASSWORD" ]] || die "No password on standard input."
+        problem=$(password_problem "$PASSWORD")
+        [[ -z "$problem" ]] || die "$problem"
+        warn_short_password "$TARGET" "$PASSWORD"
+    elif (( ASSUME_YES )); then
+        die "Use --generate or --password-stdin with --yes."
+    else
+        ask_password "$TARGET"
+    fi
+}
+
+cmd_user() {
+    local content exists=0
+    require_installed
+    if [[ "$ACTION" == list ]]; then
+        read_secrets | secrets_list
+        return 0
+    fi
+    if read_secrets | secrets_has "$TARGET"; then exists=1; fi
+    case "$ACTION" in
+        add)
+            valid_username "$TARGET" || die "Not a valid username. Use letters, digits and . _ @ - and start with a letter or digit."
+            (( ! exists )) || die "User $TARGET already exists. Change the password with: user passwd $TARGET"
+            choose_password
+            content=$(read_secrets | secrets_set "$TARGET" "$PASSWORD")
+            ;;
+        passwd)
+            (( exists )) || die "There is no user $TARGET."
+            choose_password
+            content=$(read_secrets | secrets_set "$TARGET" "$PASSWORD")
+            ;;
+        remove)
+            (( exists )) || die "There is no user $TARGET."
+            content=$(read_secrets | secrets_unset "$TARGET")
+            ;;
+    esac
+    put_file "$content" "$IPSEC_SECRETS" 600
+    reload_secrets
+    # Changing the secret alone would leave someone who is connected online.
+    if [[ "$ACTION" != add ]]; then end_sessions "$TARGET"; fi
+    if [[ "$ACTION" == remove ]]; then remove_file "$(profile_path "$TARGET")"; fi
+    write_exports
+    if (( DRY_RUN )); then info "Dry run: nothing was changed."; return 0; fi
+    case "$ACTION" in
+        add)    success "Added $TARGET." ;;
+        passwd) success "Changed the password of $TARGET." ;;
+        remove) success "Removed $TARGET." ;;
+    esac
+    if (( GENERATE )) && [[ "$ACTION" != remove ]]; then
+        printf '  Password for %s (shown only now): %s\n' "$TARGET" "$PASSWORD"
+    fi
+}
 
 # ── export ─────────────────────────────────────────────────────
 cmd_export() {
@@ -1503,6 +1600,8 @@ parse_args() {
             --allow-ipv6)        OPT_BLOCK_IPV6=0 ;;
             --new-ca)            NEW_CA=1 ;;
             --replace-config)    REPLACE_CONFIG=1 ;;
+            --password-stdin)    PASSWORD_STDIN=1 ;;
+            --generate)          GENERATE=1 ;;
             -y | --yes)          ASSUME_YES=1 ;;
             -n | --dry-run)      DRY_RUN=1 ;;
             -h | --help)         COMMAND=help; return 0 ;;
@@ -1514,6 +1613,14 @@ parse_args() {
     done
     COMMAND="${words[0]:-install}"
     case "$COMMAND" in
+        user)
+            ACTION="${words[1]:-}" TARGET="${words[2]:-}"
+            case "$ACTION" in
+                list) (( ${#words[@]} == 2 )) || usage_error "user list takes no name" ;;
+                add | passwd | remove) [[ ${#words[@]} -eq 3 && -n "$TARGET" ]] || usage_error "user $ACTION needs one name" ;;
+                *) usage_error "Use: user list, add, passwd or remove" ;;
+            esac
+            ;;
         install | export | help)
             (( ${#words[@]} <= 1 )) || usage_error "Unexpected argument: ${words[1]}"
             ;;
@@ -1551,6 +1658,7 @@ main() {
     if (( ! DRY_RUN )); then take_lock; fi
     case "$COMMAND" in
         install)    cmd_install ;;
+        user)       cmd_user ;;
         export)     cmd_export ;;
     esac
 }
