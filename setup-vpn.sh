@@ -60,7 +60,7 @@ reset_options() {
     OPT_USERS_FILE="" OPT_CA_KEY="" OPT_BLOCK_IPV6=""
     OPT_SSH_PORTS=() OPT_USERS=()
     ASSUME_YES=0 DRY_RUN=0 NEW_CA=0 REPLACE_CONFIG=0
-    PASSWORD_STDIN=0 GENERATE=0
+    PASSWORD_STDIN=0 GENERATE=0 REMOVE_PACKAGES=0
 }
 
 # ── Paths ──────────────────────────────────────────────────────
@@ -132,6 +132,7 @@ Commands
   status                Check the service, firewall and certificates
   renew-cert            Issue a new server certificate from the same authority
   export                Write the client files to /root/vpn-export again
+  uninstall             Undo the setup and restore the earlier settings
 
 Install options
   --server ADDRESS      Public IP address or hostname of this server
@@ -155,6 +156,7 @@ Other options
   --password-stdin      user add/passwd: read the password from standard input
   --generate            user add/passwd: generate a password and print it
   --ca-key FILE         install/renew-cert: use a CA key kept elsewhere
+  --remove-packages     uninstall: also remove the packages install added
   -y, --yes             Ask nothing; use the options, existing settings
                         and defaults
   -n, --dry-run         Show what would change and change nothing
@@ -1640,7 +1642,7 @@ cmd_status() {
     (( PROBLEMS == 0 )) || { printf '\n'; warn "$PROBLEMS problem(s) found."; return 1; }
 }
 
-# ── renew-cert, export ─────────────────────────────────────────
+# ── renew-cert, export, uninstall ──────────────────────────────
 cmd_renew_cert() {
     local server
     require_installed
@@ -1663,6 +1665,83 @@ cmd_renew_cert() {
 cmd_export() {
     require_installed
     write_exports
+}
+
+cmd_uninstall() {
+    local original="$BACKUP_ROOT/original" content rule package remove=()
+    load_state
+    if [[ ! -f "$STATE_FILE" ]]; then
+        require_installed
+        STATE[ADOPTED]=yes
+        STATE[UFW_RULES]="500/udp 4500/udp"
+    fi
+    warn "This stops the VPN, removes its users and settings, and restores what was there before."
+    if (( ! DRY_RUN )); then confirm "Uninstall the VPN?" N || { info "Aborted."; exit 0; }; fi
+    locate_ca
+    begin_changes
+    if (( ! DRY_RUN )); then
+        save_original
+        FIREWALL_TOUCHED=1 SERVICE_TOUCHED=1
+    fi
+
+    step "Service"
+    run systemctl disable --now strongswan-starter
+
+    step "Firewall"
+    clear_live_rules
+    if [[ -f "$BEFORE_RULES" ]]; then
+        content=$(strip_blocks < "$BEFORE_RULES") || die "$BEFORE_RULES has a \"$BLOCK_BEGIN\" line without its end line. Fix it by hand first."
+        put_file "$content" "$BEFORE_RULES"
+    fi
+    if [[ -f "$SYSCTL_UFW" ]]; then
+        content=$(strip_blocks < "$SYSCTL_UFW") || die "$SYSCTL_UFW has a \"$BLOCK_BEGIN\" line without its end line. Fix it by hand first."
+        put_file "$content" "$SYSCTL_UFW"
+    fi
+    if [[ "${STATE[IP_FORWARD_WAS]:-}" == 0 ]]; then run sysctl -q -w net.ipv4.ip_forward=0; fi
+    if command -v ufw >/dev/null; then
+        for rule in ${STATE[UFW_RULES]:-}; do
+            run ufw delete allow "$rule" || warn "Could not remove the ufw rule for $rule."
+        done
+        if [[ "${STATE[UFW_WAS_ACTIVE]:-}" == no ]]; then
+            run ufw --force disable
+        elif ufw_active; then
+            run ufw reload
+        fi
+    fi
+
+    step "Settings"
+    restore_files "$original" "$IPSEC_CONF" "$IPSEC_SECRETS" "$ACTIVE_CA" "$ACTIVE_CERT" "$ACTIVE_KEY"
+    if [[ "${STATE[SERVICE_WAS]:-}" == active ]]; then run systemctl enable --now strongswan-starter; fi
+    if [[ "${STATE[OTHER_SERVICE_WAS]:-}" == enabled ]]; then run systemctl enable --now strongswan.service; fi
+    for rule in "$EXPORT_DIR"/{ca-cert.pem,ca-cert.crt,vpn-info.txt,windows-setup.ps1} "$EXPORT_DIR"/*.mobileconfig; do
+        remove_file "$rule"
+    done
+    if [[ -d "$EXPORT_DIR" ]]; then run rmdir "$EXPORT_DIR" 2>/dev/null || true; fi
+    remove_file "$STATE_FILE"
+    end_changes
+    if (( ! DRY_RUN )); then mv "$original" "$RUN_BACKUP/original"; fi
+
+    for package in ${STATE[NEW_PACKAGES]:-}; do
+        case "$package" in
+            *strongswan* | libcharon*) remove+=("$package") ;;
+        esac
+    done
+    if (( ${#remove[@]} )); then
+        if (( REMOVE_PACKAGES )); then
+            step "Packages"
+            run apt-get remove -y -qq "${remove[@]}"
+        else
+            info "The packages stay installed. To remove them: sudo apt remove ${remove[*]}"
+        fi
+    fi
+    echo ""
+    if (( DRY_RUN )); then info "Dry run: nothing was changed."; return 0; fi
+    success "The VPN is uninstalled."
+    info "Kept: the last settings in $RUN_BACKUP"
+    if [[ -d "$PKI_DIR" ]]; then info "Kept: the certificate authority in $PKI_DIR. A later install uses it again. Delete the folder if you don't want that."; fi
+    if [[ "${STATE[ADOPTED]:-}" == yes ]]; then
+        info "This VPN was set up by version 1, which kept no record of the firewall before it. ufw and IP forwarding are left on."
+    fi
 }
 
 # ── Command line ───────────────────────────────────────────────
@@ -1700,6 +1779,7 @@ parse_args() {
             --replace-config)    REPLACE_CONFIG=1 ;;
             --password-stdin)    PASSWORD_STDIN=1 ;;
             --generate)          GENERATE=1 ;;
+            --remove-packages)   REMOVE_PACKAGES=1 ;;
             -y | --yes)          ASSUME_YES=1 ;;
             -n | --dry-run)      DRY_RUN=1 ;;
             -h | --help)         COMMAND=help; return 0 ;;
@@ -1719,7 +1799,7 @@ parse_args() {
                 *) usage_error "Use: user list, add, passwd or remove" ;;
             esac
             ;;
-        install | status | renew-cert | export | help)
+        install | status | renew-cert | export | uninstall | help)
             (( ${#words[@]} <= 1 )) || usage_error "Unexpected argument: ${words[1]}"
             ;;
         *) usage_error "Unknown command: $COMMAND" ;;
@@ -1760,6 +1840,7 @@ main() {
         status)     cmd_status ;;
         renew-cert) cmd_renew_cert ;;
         export)     cmd_export ;;
+        uninstall)  cmd_uninstall ;;
     esac
 }
 
