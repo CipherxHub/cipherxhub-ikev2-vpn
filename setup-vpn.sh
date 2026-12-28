@@ -129,6 +129,8 @@ Commands
   user add NAME         Add a user
   user passwd NAME      Change a user's password
   user remove NAME      Remove a user and end their session
+  status                Check the service, firewall and certificates
+  renew-cert            Issue a new server certificate from the same authority
   export                Write the client files to /root/vpn-export again
 
 Install options
@@ -152,7 +154,7 @@ Install options
 Other options
   --password-stdin      user add/passwd: read the password from standard input
   --generate            user add/passwd: generate a password and print it
-  --ca-key FILE         install: use a CA key kept elsewhere
+  --ca-key FILE         install/renew-cert: use a CA key kept elsewhere
   -y, --yes             Ask nothing; use the options, existing settings
                         and defaults
   -n, --dry-run         Show what would change and change nothing
@@ -1496,6 +1498,7 @@ install_summary() {
   and follow docs/clients.md.
 
   Users  : sudo bash setup-vpn.sh user add NAME
+  Check  : sudo bash setup-vpn.sh status
   Logs   : sudo journalctl -u strongswan-starter -f
 EOF
 }
@@ -1561,7 +1564,102 @@ cmd_user() {
     fi
 }
 
-# ── export ─────────────────────────────────────────────────────
+# ── status ─────────────────────────────────────────────────────
+check() { # check LABEL GOOD(1/0) TEXT
+    if (( $2 )); then
+        printf '  %s✓%s %-22s %s\n' "$GREEN" "$RESET" "$1" "$3"
+    else
+        printf '  %s✗%s %-22s %s\n' "$RED" "$RESET" "$1" "$3"
+        PROBLEMS=$(( PROBLEMS + 1 ))
+    fi
+}
+
+check_cert() { # check_cert LABEL FILE
+    local days
+    if days=$(cert_days_left "$2"); then
+        check "$1" "$(( days >= RENEW_BEFORE_DAYS ))" "$( (( days < 0 )) && echo "expired" || echo "expires in $days days")"
+    else
+        check "$1" 0 "missing or unreadable: $2"
+    fi
+}
+
+cmd_status() {
+    local server subnet value ufw_rules clients
+    PROBLEMS=0
+    require_installed
+    load_state
+    server=$(conf_get leftid)
+    server="${server#@}"
+    subnet=$(conf_get rightsourceip)
+    subnet="${subnet%%,*}"
+    field "Server" "$server"
+    field "Subnet" "$subnet"
+    field "Users" "$(read_secrets | secrets_list | wc -l)"
+    echo ""
+    if service_active; then check "Service" 1 "running"; else check "Service" 0 "not running. Try: journalctl -u strongswan-starter"; fi
+    if conn_loaded; then
+        check "Connection" 1 "loaded"
+    else
+        check "Connection" 0 "$CONN_NAME is not loaded"
+    fi
+    value=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || true)
+    check "IP forwarding" "$(( ${value:-0} == 1 ))" "net.ipv4.ip_forward = ${value:-unknown}"
+    ufw_rules=$(ufw status 2>/dev/null || true)
+    if [[ "$ufw_rules" == *"Status: active"* ]]; then
+        check "Firewall" 1 "ufw is on"
+        for value in 500 4500; do
+            if grep -Eq "(^|[ ,])$value(,[0-9,]+)?/udp +ALLOW" <<< "$ufw_rules"; then
+                check "Port $value/udp" 1 "open"
+            else
+                check "Port $value/udp" 0 "not open in ufw"
+            fi
+        done
+    else
+        check "Firewall" 0 "ufw is off, so clients get no internet access after a restart"
+    fi
+    if [[ -f "$BEFORE_RULES" ]] && grep -Fq -- "-s $subnet " "$BEFORE_RULES" && grep -q -- "-j MASQUERADE" "$BEFORE_RULES"; then
+        check "Client routing" 1 "rules for $subnet are in place"
+    else
+        check "Client routing" 0 "no rules for $subnet in $BEFORE_RULES"
+    fi
+    check_cert "Server certificate" "$ACTIVE_CERT"
+    if [[ -s "$ACTIVE_CERT" ]]; then
+        if cert_covers "$ACTIVE_CERT" "$server"; then
+            check "Certificate address" 1 "matches $server"
+        else
+            check "Certificate address" 0 "is not valid for $server"
+        fi
+    fi
+    check_cert "Authority" "$ACTIVE_CA"
+    locate_ca
+    if [[ -n "$CA_KEY" ]]; then
+        printf '\n  Note: the authority key is on this server (%s).\n  Keep a copy somewhere safe and delete it here if you want to be careful.\n' "$CA_KEY"
+    fi
+    clients=$(connected_clients)
+    printf '\n  Connected now: %s\n' "${clients:-nobody}"
+    (( PROBLEMS == 0 )) || { printf '\n'; warn "$PROBLEMS problem(s) found."; return 1; }
+}
+
+# ── renew-cert, export ─────────────────────────────────────────
+cmd_renew_cert() {
+    local server
+    require_installed
+    load_state
+    server=$(conf_get leftid)
+    server="${server#@}"
+    locate_ca
+    [[ -n "$CA_CERT" ]] || die "No certificate authority found on this server."
+    (( $(cert_days_left "$CA_CERT") > 0 )) || die "The certificate authority has expired. Start a new one with: install --new-ca"
+    [[ -n "$CA_KEY" ]] || die "The authority's key isn't on this server. Pass it with --ca-key FILE."
+    info "This restarts the VPN, so connected clients drop and have to reconnect."
+    if (( ! DRY_RUN )); then confirm "Renew the certificate for $server?" || { info "Aborted."; exit 0; }; fi
+    begin_changes
+    issue_server_cert "$server"
+    restart_vpn
+    end_changes
+    if (( DRY_RUN )); then info "Dry run: nothing was changed."; else success "Done. Devices need no changes."; fi
+}
+
 cmd_export() {
     require_installed
     write_exports
@@ -1621,7 +1719,7 @@ parse_args() {
                 *) usage_error "Use: user list, add, passwd or remove" ;;
             esac
             ;;
-        install | export | help)
+        install | status | renew-cert | export | help)
             (( ${#words[@]} <= 1 )) || usage_error "Unexpected argument: ${words[1]}"
             ;;
         *) usage_error "Unknown command: $COMMAND" ;;
@@ -1659,6 +1757,8 @@ main() {
     case "$COMMAND" in
         install)    cmd_install ;;
         user)       cmd_user ;;
+        status)     cmd_status ;;
+        renew-cert) cmd_renew_cert ;;
         export)     cmd_export ;;
     esac
 }
