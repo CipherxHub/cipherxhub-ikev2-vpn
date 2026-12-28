@@ -60,7 +60,7 @@ reset_options() {
     OPT_USERS_FILE="" OPT_CA_KEY="" OPT_BLOCK_IPV6=""
     OPT_SSH_PORTS=() OPT_USERS=()
     ASSUME_YES=0 DRY_RUN=0 NEW_CA=0 REPLACE_CONFIG=0
-    PASSWORD_STDIN=0 GENERATE=0 REMOVE_PACKAGES=0
+    PASSWORD_STDIN=0 GENERATE=0
 }
 
 # ── Paths ──────────────────────────────────────────────────────
@@ -125,14 +125,7 @@ Usage: sudo bash setup-vpn.sh [COMMAND] [OPTIONS]
 Commands
   install               Set up the server (the default). Safe to run again:
                         it keeps the certificate authority and the users.
-  user list             List the VPN users
-  user add NAME         Add a user
-  user passwd NAME      Change a user's password
-  user remove NAME      Remove a user and end their session
-  status                Check the service, firewall and certificates
-  renew-cert            Issue a new server certificate from the same authority
   export                Write the client files to /root/vpn-export again
-  uninstall             Undo the setup and restore the earlier settings
 
 Install options
   --server ADDRESS      Public IP address or hostname of this server
@@ -153,10 +146,7 @@ Install options
                         connections in it (a backup is kept)
 
 Other options
-  --password-stdin      user add/passwd: read the password from standard input
-  --generate            user add/passwd: generate a password and print it
-  --ca-key FILE         install/renew-cert: use a CA key kept elsewhere
-  --remove-packages     uninstall: also remove the packages install added
+  --ca-key FILE         install: use a CA key kept elsewhere
   -y, --yes             Ask nothing; use the options, existing settings
                         and defaults
   -n, --dry-run         Show what would change and change nothing
@@ -1120,38 +1110,6 @@ restart_vpn() {
     die "strongSwan did not start with the new settings. Check: journalctl -u strongswan-starter"
 }
 
-reload_secrets() {
-    if service_active; then
-        run ipsec rereadsecrets
-    else
-        warn "The VPN service isn't running. The change applies when it starts."
-    fi
-}
-
-# "CONNECTION[ID] USER" for each connected client.
-connected_clients() {
-    ipsec statusall 2>/dev/null | awk '
-        match($0, /^ *[^ ]+\[[0-9]+\]: Remote EAP identity: /) {
-            sa = $1; sub(/:$/, "", sa)
-            print sa, substr($0, RSTART + RLENGTH)
-        }' || true
-}
-
-end_sessions() { # end_sessions USER
-    local sa user
-    while read -r sa user; do
-        if same_user "$user" "$1"; then
-            if (( DRY_RUN )); then
-                run ipsec down "$sa"
-            elif ipsec down "$sa" >/dev/null; then
-                info "Ended a session of $1."
-            else
-                warn "Could not end the session $sa of $1."
-            fi
-        fi
-    done < <(connected_clients)
-}
-
 # ── install ────────────────────────────────────────────────────
 resolve_crypto() { # EXISTING_IKE EXISTING_ESP — sets IKE, ESP and CRYPTO
     local mode="$OPT_CRYPTO"
@@ -1220,7 +1178,7 @@ choose_users() {
         ask count "How many VPN users do you want to $( (( low )) && echo create || echo add)? [$low-10]: "
         count="${count:-$low}"
         if [[ ! "$count" =~ ^[0-9]{1,2}$ ]] || (( 10#$count < low || 10#$count > 10 )); then
-            die "Please enter a number between $low and 10. More users can be added later with: user add NAME"
+            die "Please enter a number between $low and 10."
         fi
         for (( i = 1; i <= 10#$count; i++ )); do
             echo ""
@@ -1499,8 +1457,6 @@ install_summary() {
   Next: copy the files from $EXPORT_DIR to your devices
   and follow docs/clients.md.
 
-  Users  : sudo bash setup-vpn.sh user add NAME
-  Check  : sudo bash setup-vpn.sh status
   Logs   : sudo journalctl -u strongswan-starter -f
 EOF
 }
@@ -1508,240 +1464,10 @@ EOF
 # ── user ───────────────────────────────────────────────────────
 require_installed() { is_installed || die "The VPN isn't set up on this server yet. Run: sudo bash setup-vpn.sh"; }
 
-choose_password() { # sets PASSWORD for TARGET
-    local problem
-    if (( GENERATE )); then
-        PASSWORD=$(generate_password)
-    elif (( PASSWORD_STDIN )); then
-        IFS= read -r PASSWORD || [[ -n "$PASSWORD" ]] || die "No password on standard input."
-        problem=$(password_problem "$PASSWORD")
-        [[ -z "$problem" ]] || die "$problem"
-        warn_short_password "$TARGET" "$PASSWORD"
-    elif (( ASSUME_YES )); then
-        die "Use --generate or --password-stdin with --yes."
-    else
-        ask_password "$TARGET"
-    fi
-}
-
-cmd_user() {
-    local content exists=0
-    require_installed
-    if [[ "$ACTION" == list ]]; then
-        read_secrets | secrets_list
-        return 0
-    fi
-    if read_secrets | secrets_has "$TARGET"; then exists=1; fi
-    case "$ACTION" in
-        add)
-            valid_username "$TARGET" || die "Not a valid username. Use letters, digits and . _ @ - and start with a letter or digit."
-            (( ! exists )) || die "User $TARGET already exists. Change the password with: user passwd $TARGET"
-            choose_password
-            content=$(read_secrets | secrets_set "$TARGET" "$PASSWORD")
-            ;;
-        passwd)
-            (( exists )) || die "There is no user $TARGET."
-            choose_password
-            content=$(read_secrets | secrets_set "$TARGET" "$PASSWORD")
-            ;;
-        remove)
-            (( exists )) || die "There is no user $TARGET."
-            content=$(read_secrets | secrets_unset "$TARGET")
-            ;;
-    esac
-    put_file "$content" "$IPSEC_SECRETS" 600
-    reload_secrets
-    # Changing the secret alone would leave someone who is connected online.
-    if [[ "$ACTION" != add ]]; then end_sessions "$TARGET"; fi
-    if [[ "$ACTION" == remove ]]; then remove_file "$(profile_path "$TARGET")"; fi
-    write_exports
-    if (( DRY_RUN )); then info "Dry run: nothing was changed."; return 0; fi
-    case "$ACTION" in
-        add)    success "Added $TARGET." ;;
-        passwd) success "Changed the password of $TARGET." ;;
-        remove) success "Removed $TARGET." ;;
-    esac
-    if (( GENERATE )) && [[ "$ACTION" != remove ]]; then
-        printf '  Password for %s (shown only now): %s\n' "$TARGET" "$PASSWORD"
-    fi
-}
-
-# ── status ─────────────────────────────────────────────────────
-check() { # check LABEL GOOD(1/0) TEXT
-    if (( $2 )); then
-        printf '  %s✓%s %-22s %s\n' "$GREEN" "$RESET" "$1" "$3"
-    else
-        printf '  %s✗%s %-22s %s\n' "$RED" "$RESET" "$1" "$3"
-        PROBLEMS=$(( PROBLEMS + 1 ))
-    fi
-}
-
-check_cert() { # check_cert LABEL FILE
-    local days
-    if days=$(cert_days_left "$2"); then
-        check "$1" "$(( days >= RENEW_BEFORE_DAYS ))" "$( (( days < 0 )) && echo "expired" || echo "expires in $days days")"
-    else
-        check "$1" 0 "missing or unreadable: $2"
-    fi
-}
-
-cmd_status() {
-    local server subnet value ufw_rules clients
-    PROBLEMS=0
-    require_installed
-    load_state
-    server=$(conf_get leftid)
-    server="${server#@}"
-    subnet=$(conf_get rightsourceip)
-    subnet="${subnet%%,*}"
-    field "Server" "$server"
-    field "Subnet" "$subnet"
-    field "Users" "$(read_secrets | secrets_list | wc -l)"
-    echo ""
-    if service_active; then check "Service" 1 "running"; else check "Service" 0 "not running. Try: journalctl -u strongswan-starter"; fi
-    if conn_loaded; then
-        check "Connection" 1 "loaded"
-    else
-        check "Connection" 0 "$CONN_NAME is not loaded"
-    fi
-    value=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || true)
-    check "IP forwarding" "$(( ${value:-0} == 1 ))" "net.ipv4.ip_forward = ${value:-unknown}"
-    ufw_rules=$(ufw status 2>/dev/null || true)
-    if [[ "$ufw_rules" == *"Status: active"* ]]; then
-        check "Firewall" 1 "ufw is on"
-        for value in 500 4500; do
-            if grep -Eq "(^|[ ,])$value(,[0-9,]+)?/udp +ALLOW" <<< "$ufw_rules"; then
-                check "Port $value/udp" 1 "open"
-            else
-                check "Port $value/udp" 0 "not open in ufw"
-            fi
-        done
-    else
-        check "Firewall" 0 "ufw is off, so clients get no internet access after a restart"
-    fi
-    if [[ -f "$BEFORE_RULES" ]] && grep -Fq -- "-s $subnet " "$BEFORE_RULES" && grep -q -- "-j MASQUERADE" "$BEFORE_RULES"; then
-        check "Client routing" 1 "rules for $subnet are in place"
-    else
-        check "Client routing" 0 "no rules for $subnet in $BEFORE_RULES"
-    fi
-    check_cert "Server certificate" "$ACTIVE_CERT"
-    if [[ -s "$ACTIVE_CERT" ]]; then
-        if cert_covers "$ACTIVE_CERT" "$server"; then
-            check "Certificate address" 1 "matches $server"
-        else
-            check "Certificate address" 0 "is not valid for $server"
-        fi
-    fi
-    check_cert "Authority" "$ACTIVE_CA"
-    locate_ca
-    if [[ -n "$CA_KEY" ]]; then
-        printf '\n  Note: the authority key is on this server (%s).\n  Keep a copy somewhere safe and delete it here if you want to be careful.\n' "$CA_KEY"
-    fi
-    clients=$(connected_clients)
-    printf '\n  Connected now: %s\n' "${clients:-nobody}"
-    (( PROBLEMS == 0 )) || { printf '\n'; warn "$PROBLEMS problem(s) found."; return 1; }
-}
-
-# ── renew-cert, export, uninstall ──────────────────────────────
-cmd_renew_cert() {
-    local server
-    require_installed
-    load_state
-    server=$(conf_get leftid)
-    server="${server#@}"
-    locate_ca
-    [[ -n "$CA_CERT" ]] || die "No certificate authority found on this server."
-    (( $(cert_days_left "$CA_CERT") > 0 )) || die "The certificate authority has expired. Start a new one with: install --new-ca"
-    [[ -n "$CA_KEY" ]] || die "The authority's key isn't on this server. Pass it with --ca-key FILE."
-    info "This restarts the VPN, so connected clients drop and have to reconnect."
-    if (( ! DRY_RUN )); then confirm "Renew the certificate for $server?" || { info "Aborted."; exit 0; }; fi
-    begin_changes
-    issue_server_cert "$server"
-    restart_vpn
-    end_changes
-    if (( DRY_RUN )); then info "Dry run: nothing was changed."; else success "Done. Devices need no changes."; fi
-}
-
+# ── export ─────────────────────────────────────────────────────
 cmd_export() {
     require_installed
     write_exports
-}
-
-cmd_uninstall() {
-    local original="$BACKUP_ROOT/original" content rule package remove=()
-    load_state
-    if [[ ! -f "$STATE_FILE" ]]; then
-        require_installed
-        STATE[ADOPTED]=yes
-        STATE[UFW_RULES]="500/udp 4500/udp"
-    fi
-    warn "This stops the VPN, removes its users and settings, and restores what was there before."
-    if (( ! DRY_RUN )); then confirm "Uninstall the VPN?" N || { info "Aborted."; exit 0; }; fi
-    locate_ca
-    begin_changes
-    if (( ! DRY_RUN )); then
-        save_original
-        FIREWALL_TOUCHED=1 SERVICE_TOUCHED=1
-    fi
-
-    step "Service"
-    run systemctl disable --now strongswan-starter
-
-    step "Firewall"
-    clear_live_rules
-    if [[ -f "$BEFORE_RULES" ]]; then
-        content=$(strip_blocks < "$BEFORE_RULES") || die "$BEFORE_RULES has a \"$BLOCK_BEGIN\" line without its end line. Fix it by hand first."
-        put_file "$content" "$BEFORE_RULES"
-    fi
-    if [[ -f "$SYSCTL_UFW" ]]; then
-        content=$(strip_blocks < "$SYSCTL_UFW") || die "$SYSCTL_UFW has a \"$BLOCK_BEGIN\" line without its end line. Fix it by hand first."
-        put_file "$content" "$SYSCTL_UFW"
-    fi
-    if [[ "${STATE[IP_FORWARD_WAS]:-}" == 0 ]]; then run sysctl -q -w net.ipv4.ip_forward=0; fi
-    if command -v ufw >/dev/null; then
-        for rule in ${STATE[UFW_RULES]:-}; do
-            run ufw delete allow "$rule" || warn "Could not remove the ufw rule for $rule."
-        done
-        if [[ "${STATE[UFW_WAS_ACTIVE]:-}" == no ]]; then
-            run ufw --force disable
-        elif ufw_active; then
-            run ufw reload
-        fi
-    fi
-
-    step "Settings"
-    restore_files "$original" "$IPSEC_CONF" "$IPSEC_SECRETS" "$ACTIVE_CA" "$ACTIVE_CERT" "$ACTIVE_KEY"
-    if [[ "${STATE[SERVICE_WAS]:-}" == active ]]; then run systemctl enable --now strongswan-starter; fi
-    if [[ "${STATE[OTHER_SERVICE_WAS]:-}" == enabled ]]; then run systemctl enable --now strongswan.service; fi
-    for rule in "$EXPORT_DIR"/{ca-cert.pem,ca-cert.crt,vpn-info.txt,windows-setup.ps1} "$EXPORT_DIR"/*.mobileconfig; do
-        remove_file "$rule"
-    done
-    if [[ -d "$EXPORT_DIR" ]]; then run rmdir "$EXPORT_DIR" 2>/dev/null || true; fi
-    remove_file "$STATE_FILE"
-    end_changes
-    if (( ! DRY_RUN )); then mv "$original" "$RUN_BACKUP/original"; fi
-
-    for package in ${STATE[NEW_PACKAGES]:-}; do
-        case "$package" in
-            *strongswan* | libcharon*) remove+=("$package") ;;
-        esac
-    done
-    if (( ${#remove[@]} )); then
-        if (( REMOVE_PACKAGES )); then
-            step "Packages"
-            run apt-get remove -y -qq "${remove[@]}"
-        else
-            info "The packages stay installed. To remove them: sudo apt remove ${remove[*]}"
-        fi
-    fi
-    echo ""
-    if (( DRY_RUN )); then info "Dry run: nothing was changed."; return 0; fi
-    success "The VPN is uninstalled."
-    info "Kept: the last settings in $RUN_BACKUP"
-    if [[ -d "$PKI_DIR" ]]; then info "Kept: the certificate authority in $PKI_DIR. A later install uses it again. Delete the folder if you don't want that."; fi
-    if [[ "${STATE[ADOPTED]:-}" == yes ]]; then
-        info "This VPN was set up by version 1, which kept no record of the firewall before it. ufw and IP forwarding are left on."
-    fi
 }
 
 # ── Command line ───────────────────────────────────────────────
@@ -1777,9 +1503,6 @@ parse_args() {
             --allow-ipv6)        OPT_BLOCK_IPV6=0 ;;
             --new-ca)            NEW_CA=1 ;;
             --replace-config)    REPLACE_CONFIG=1 ;;
-            --password-stdin)    PASSWORD_STDIN=1 ;;
-            --generate)          GENERATE=1 ;;
-            --remove-packages)   REMOVE_PACKAGES=1 ;;
             -y | --yes)          ASSUME_YES=1 ;;
             -n | --dry-run)      DRY_RUN=1 ;;
             -h | --help)         COMMAND=help; return 0 ;;
@@ -1791,15 +1514,7 @@ parse_args() {
     done
     COMMAND="${words[0]:-install}"
     case "$COMMAND" in
-        user)
-            ACTION="${words[1]:-}" TARGET="${words[2]:-}"
-            case "$ACTION" in
-                list) (( ${#words[@]} == 2 )) || usage_error "user list takes no name" ;;
-                add | passwd | remove) [[ ${#words[@]} -eq 3 && -n "$TARGET" ]] || usage_error "user $ACTION needs one name" ;;
-                *) usage_error "Use: user list, add, passwd or remove" ;;
-            esac
-            ;;
-        install | status | renew-cert | export | uninstall | help)
+        install | export | help)
             (( ${#words[@]} <= 1 )) || usage_error "Unexpected argument: ${words[1]}"
             ;;
         *) usage_error "Unknown command: $COMMAND" ;;
@@ -1836,11 +1551,7 @@ main() {
     if (( ! DRY_RUN )); then take_lock; fi
     case "$COMMAND" in
         install)    cmd_install ;;
-        user)       cmd_user ;;
-        status)     cmd_status ;;
-        renew-cert) cmd_renew_cert ;;
         export)     cmd_export ;;
-        uninstall)  cmd_uninstall ;;
     esac
 }
 
