@@ -1,0 +1,41 @@
+#!/bin/bash
+# Stands in for every system command the script calls. Nothing here touches the
+# real system: it logs the call and keeps its state in $STUB_DIR.
+name="${0##*/}"
+printf '%s %s\n' "$name" "$*" >> "$STUB_DIR/calls"
+if [[ -f "$STUB_DIR/fail" ]] && grep -qxF -- "$name $*" "$STUB_DIR/fail"; then exit 1; fi
+
+on()  { [[ -e "$STUB_DIR/$1" ]]; }
+case "$name $*" in
+    "ufw status")        on ufw-active && echo "Status: active" || echo "Status: inactive"
+                         cat "$STUB_DIR/ufw-status" 2>/dev/null ;;
+    "ufw show added")    cat "$STUB_DIR/ufw-added" 2>/dev/null ;;
+    "ufw --force enable")  touch "$STUB_DIR/ufw-active" ;;
+    "ufw --force disable") rm -f "$STUB_DIR/ufw-active" ;;
+    "ufw allow "*)       echo "ufw allow $3$2" >/dev/null
+                         echo "$name $*" >> "$STUB_DIR/ufw-added" ;;
+    "systemctl is-active --quiet strongswan-starter") on service-active ;;
+    "systemctl is-active"* | "systemctl is-enabled"*) exit 3 ;;
+    "systemctl show -p Id"*) echo "strongswan.service" ;;
+    "systemctl restart strongswan-starter" | "systemctl enable --now strongswan-starter")
+                         on service-broken || touch "$STUB_DIR/service-active" ;;
+    "systemctl stop strongswan-starter" | "systemctl disable --now strongswan-starter")
+                         rm -f "$STUB_DIR/service-active" ;;
+    "ipsec statusall")   on service-active || exit 3
+                         echo "   ikev2-vpn:  %any...%any  IKEv2, dpddelay=300s"
+                         cat "$STUB_DIR/sessions" 2>/dev/null ;;
+    "iptables "*" -D "*)  # each rule in "live" can be deleted once per copy
+                         rule="${*:3}"
+                         line=$(grep -nxF -- "$rule" "$STUB_DIR/live" 2>/dev/null | head -n 1 | cut -d: -f1)
+                         [[ -n "$line" ]] || exit 1
+                         sed -i "${line}d" "$STUB_DIR/live" ;;
+    "iptables "*)        exit 1 ;;
+    "sysctl -n "*)       echo 0 ;;
+    "dpkg-query "*)      on packages-missing && exit 1; printf 'install ok installed' ;;
+    "ip -4 route show default") cat "$STUB_DIR/route" ;;
+    "ip -4 -o addr show")  echo "2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0" ;;
+    "ss "*)              cat "$STUB_DIR/ss" 2>/dev/null ;;
+    "sshd -T")           cat "$STUB_DIR/sshd" 2>/dev/null ;;
+    "curl "*)            echo "203.0.113.10" ;;
+    "getent "*)          exit 2 ;;
+esac
