@@ -126,8 +126,9 @@ vpn() {
 ok()    { vpn "$@"; (( STATUS == 0 )) || fail "failed ($STATUS): $*"$'\n'"$OUT"; }
 bad()   { vpn "$@"; (( STATUS != 0 )) || fail "should have failed: $*"; }
 calls() { cat "$STUB_DIR/calls" 2>/dev/null; }
-# Checksums of everything on the fake server, except the stubs' own files.
-snapshot() { (cd "$ROOT" && find . -path ./stub -prune -o -type f -print0 | sort -z | xargs -0 sha256sum); }
+# Checksums of everything on the fake server, except the stubs' own files and the
+# script's lock file, which it only creates where flock exists.
+snapshot() { (cd "$ROOT" && find . -path ./stub -prune -o -type f ! -path ./run/cipherxhub-vpn.lock -print0 | sort -z | xargs -0 sha256sum); }
 
 # ── Validation ─────────────────────────────────────────────────
 test_validation() {
@@ -570,7 +571,7 @@ test_client_files() {
     if [[ -n "$python" ]] && "$python" -c 'pass' 2>/dev/null; then
         printf '%s\n' "$profile" | "$python" -c '
 import plistlib, sys
-p = plistlib.load(sys.stdin.buffer)
+p = plistlib.loads(sys.stdin.buffer.read())
 ca, vpn = p["PayloadContent"]
 assert ca["PayloadContent"][:1] == b"\x30"
 assert vpn["IKEv2"]["AuthName"] == "a<&\"b"
